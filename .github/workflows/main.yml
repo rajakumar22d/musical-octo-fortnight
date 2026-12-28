@@ -1,0 +1,379 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-pc-rdp
+  cancel-in-progress: false
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Validate settings
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          RDP_SECRET: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) { throw 'Add TAILSCALE_AUTH_KEY to repository secrets.' }
+          if ($env:RDP_SECRET -and ($env:RDP_SECRET.Length -lt 12 -or $env:RDP_SECRET -match '[\r\n]')) {
+            throw 'RDP_PASSWORD must have at least 12 characters and no line breaks.'
+          }
+
+      - name: Configure RDP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+          Set-ItemProperty -Path $ts -Name 'fDenyTSConnections' -Value 0 -Force
+          Set-ItemProperty -Path "$ts\WinStations\RDP-Tcp" -Name 'PortNumber' -Value 3389 -Force
+          Set-ItemProperty -Path "$ts\WinStations\RDP-Tcp" -Name 'UserAuthentication' -Value 1 -Force
+          Set-ItemProperty -Path "$ts\WinStations\RDP-Tcp" -Name 'SecurityLayer' -Value 2 -Force
+
+          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $pol -Force | Out-Null
+          Set-ItemProperty -Path $pol -Name 'MaxIdleTime' -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $pol -Name 'MaxDisconnectionTime' -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $pol -Name 'MaxConnectionTime' -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $pol -Name 'AudioRedirectionMode' -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $pol -Name 'fDisableAudioCapture' -Value 0 -Type DWord -Force
+
+          foreach ($svc in 'AudioEndpointBuilder', 'Audiosrv') {
+            Set-Service -Name $svc -StartupType Automatic
+            Start-Service -Name $svc -ErrorAction SilentlyContinue
+          }
+
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+          Get-NetFirewallRule -DisplayName 'RDP-Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'RDP-Tailscale' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 `
+            -RemoteAddress '100.64.0.0/10','fd7a:115c:a1e0::/48' -Profile Any | Out-Null
+
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management' -Name 'TempPageFile' -Value 0 -Type DWord -Force
+
+          Restart-Service -Name TermService -Force
+
+      - name: Remove Service Fabric Local Cluster Manager
+        continue-on-error: true
+        run: |
+          $name = 'ServiceFabricLocalClusterManager'
+          $pattern = 'ServiceFabricLocalClusterManager|Service ?Fabric Local Cluster'
+          Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+          Get-ScheduledTask -ErrorAction SilentlyContinue |
+            Where-Object { "$($_.TaskName) $($_.Actions.Execute) $($_.Actions.Arguments)" -match $pattern } |
+            Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+
+          foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') {
+            $item = Get-Item -Path $key -ErrorAction SilentlyContinue
+            if (-not $item) { continue }
+            foreach ($value in $item.GetValueNames()) {
+              if ("$value $($item.GetValue($value))" -match $pattern) {
+                Remove-ItemProperty -Path $key -Name $value -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+          $shell = New-Object -ComObject WScript.Shell
+          $startupDirs = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp",
+            "$env:SystemDrive\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          Get-ChildItem -Path $startupDirs -Force -ErrorAction SilentlyContinue | Where-Object {
+            $target = if ($_.Extension -eq '.lnk') { $shell.CreateShortcut($_.FullName).TargetPath } else { '' }
+            "$($_.Name) $target" -match $pattern
+          } | Remove-Item -Force -ErrorAction SilentlyContinue
+
+          Get-ChildItem -Path "$env:ProgramFiles\Microsoft SDKs\Service Fabric", "$env:ProgramFiles\Microsoft Service Fabric" `
+            -Filter "$name*" -Recurse -Force -ErrorAction SilentlyContinue |
+            Sort-Object { $_.FullName.Length } -Descending |
+            Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
+          exit 0
+
+      - name: Create RDP user
+        env:
+          RDP_SECRET: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function New-RandomPassword {
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            function Pick([string]$set, [int]$count) {
+              $bytes = New-Object byte[] 4
+              1..$count | ForEach-Object {
+                $rng.GetBytes($bytes)
+                $set[[int]([BitConverter]::ToUInt32($bytes, 0) % $set.Length)]
+              }
+            }
+            $chars = @()
+            $chars += Pick 'ABCDEFGHJKLMNPQRSTUVWXYZ' 5
+            $chars += Pick 'abcdefghijkmnopqrstuvwxyz' 5
+            $chars += Pick '23456789' 5
+            $chars += Pick '!@#%^*-_=+' 5
+            $bytes = New-Object byte[] 4
+            $shuffled = $chars | Sort-Object { $rng.GetBytes($bytes); [BitConverter]::ToUInt32($bytes, 0) }
+            -join $shuffled
+          }
+
+          if ($env:RDP_SECRET) {
+            $password = $env:RDP_SECRET
+            $source = 'secret'
+            Write-Host "::add-mask::$password"
+          } else {
+            $password = New-RandomPassword
+            $source = 'generated'
+          }
+
+          if (Get-LocalUser -Name 'RDP' -ErrorAction SilentlyContinue) { Remove-LocalUser -Name 'RDP' }
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name 'RDP' -Password $securePass -AccountNeverExpires -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group 'Administrators' -Member 'RDP'
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'RDP'
+          if (-not (Get-LocalUser -Name 'RDP')) { throw 'User creation failed.' }
+
+          "RDP_PASS=$password" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RDP_PASS_SOURCE=$source" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install WinRAR (Turkish)
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $version = '723'
+          try {
+            $page = (Invoke-WebRequest -Uri 'https://www.rarlab.com/download.htm' -UseBasicParsing -TimeoutSec 30).Content
+            $found = [regex]::Matches($page, 'winrar-x64-(\d+)tr\.exe') | ForEach-Object { [int]$_.Groups[1].Value } | Sort-Object -Descending | Select-Object -First 1
+            if ($found) { $version = [string]$found }
+          } catch {
+            Write-Warning "Could not read the WinRAR download page; using $version."
+          }
+          $exe = Join-Path $env:RUNNER_TEMP "winrar-x64-${version}tr.exe"
+          Invoke-WebRequest -Uri "https://www.rarlab.com/rar/winrar-x64-${version}tr.exe" -OutFile $exe -TimeoutSec 300
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'win\.rar') {
+            throw 'WinRAR installer signature is not valid.'
+          }
+          $p = Start-Process -FilePath $exe -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "WinRAR installer exit code $($p.ExitCode)" }
+          Remove-Item $exe -Force
+          Write-Host "WinRAR $version (Turkish) installed."
+
+      - name: Power plan
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 | Out-String
+          $guid = [regex]::Match($out, '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}').Value
+          if (-not $guid) { throw "Ultimate Performance plan could not be created: $out" }
+          powercfg -setactive $guid
+          powercfg /change monitor-timeout-ac 0
+          powercfg /change standby-timeout-ac 0
+          powercfg /change disk-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+
+      - name: Prepare desktop, browser and performance
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Get-ChildItem "$env:PUBLIC\Desktop" -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne 'desktop.ini' } |
+            Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
+
+          foreach ($root in 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Active Setup\Installed Components') {
+            Get-ChildItem -Path $root -ErrorAction SilentlyContinue | ForEach-Object {
+              $stub = (Get-ItemProperty -Path $_.PSPath -ErrorAction SilentlyContinue).StubPath
+              if ($stub -match 'configure-user-settings') { Remove-Item -Path $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+          }
+
+          $assoc = Join-Path $env:RUNNER_TEMP 'DefaultApps.xml'
+          @"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <DefaultAssociations>
+            <Association Identifier="http" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+            <Association Identifier="https" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+            <Association Identifier=".htm" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+            <Association Identifier=".html" ProgId="ChromeHTML" ApplicationName="Google Chrome" />
+          </DefaultAssociations>
+          "@ | Set-Content -Path $assoc -Encoding utf8
+          dism /Online /Import-DefaultAppAssociations:$assoc | Out-Null
+
+          $chromeLink = Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs" -Filter 'Google Chrome.lnk' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $chromePin = ''
+          if ($chromeLink) { $chromePin = '<taskbar:DesktopApp DesktopApplicationLinkPath="' + $chromeLink.FullName + '" />' }
+          $shellDir = Join-Path $env:SystemDrive 'Users\Default\AppData\Local\Microsoft\Windows\Shell'
+          New-Item -ItemType Directory -Path $shellDir -Force | Out-Null
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <LayoutModificationTemplate
+              xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification"
+              xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout"
+              xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout"
+              xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout"
+              Version="1">
+            <CustomTaskbarLayoutCollection PinListPlacement="Replace">
+              <defaultlayout:TaskbarLayout>
+                <taskbar:TaskbarPinList>
+                  <taskbar:DesktopApp DesktopApplicationID="Microsoft.Windows.Explorer" />
+                  $chromePin
+                </taskbar:TaskbarPinList>
+              </defaultlayout:TaskbarLayout>
+            </CustomTaskbarLayoutCollection>
+          </LayoutModificationTemplate>
+          "@ | Set-Content -Path (Join-Path $shellDir 'LayoutModification.xml') -Encoding utf8
+
+          $hive = Join-Path $env:SystemDrive 'Users\Default\NTUSER.DAT'
+          reg load HKU\TempDefault $hive | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not load the default user profile.' }
+          try {
+            $hk = 'Registry::HKEY_USERS\TempDefault'
+            function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type) {
+              if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
+              New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+            }
+            $icons = "$hk\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"
+            foreach ($guid in '{20D04FE0-3AEA-1069-A2D8-08002B30309D}', '{59031a47-3f72-44a7-89c5-5595fe6b30ee}', '{645FF040-5081-101B-9F08-00AA002F954E}') {
+              Set-Reg $icons $guid 0 DWord
+            }
+
+            $explorer = "$hk\Software\Microsoft\Windows\CurrentVersion\Explorer"
+            Set-Reg "$explorer\VisualEffects" 'VisualFXSetting' 2 DWord
+            Set-Reg "$explorer\Advanced" 'ListviewAlphaSelect' 0 DWord
+            Set-Reg "$explorer\Advanced" 'ListviewShadow' 0 DWord
+            Set-Reg "$explorer\Advanced" 'TaskbarAnimations' 0 DWord
+            Set-Reg "$explorer\Advanced" 'IconsOnly' 1 DWord
+            Set-Reg "$hk\Software\Microsoft\Windows\DWM" 'EnableAeroPeek' 0 DWord
+            Set-Reg "$hk\Software\Microsoft\Windows\DWM" 'AlwaysHibernateThumbnails' 0 DWord
+            Set-Reg "$hk\Control Panel\Desktop" 'UserPreferencesMask' ([byte[]](0x90, 0x12, 0x03, 0x80, 0x10, 0x00, 0x00, 0x00)) Binary
+            Set-Reg "$hk\Control Panel\Desktop" 'DragFullWindows' '0' String
+            Set-Reg "$hk\Control Panel\Desktop" 'FontSmoothing' '0' String
+            Set-Reg "$hk\Control Panel\Desktop\WindowMetrics" 'MinAnimate' '0' String
+          } finally {
+            for ($i = 0; $i -lt 5; $i++) {
+              [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+              reg unload HKU\TempDefault 2>$null | Out-Null
+              if ($LASTEXITCODE -eq 0) { break }
+              Start-Sleep -Seconds 1
+            }
+          }
+
+          $logonScript = Join-Path $env:ProgramData 'rdp-logon.ps1'
+          @'
+          Start-Sleep -Seconds 30
+          Get-Process -Name SystemPropertiesPerformance -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          foreach ($dir in "$env:PUBLIC\Desktop", "$env:USERPROFILE\Desktop") {
+            Get-ChildItem -Path $dir -Filter '*.lnk' -Force -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^(Microsoft Edge|Google Chrome)' } |
+              Remove-Item -Force -ErrorAction SilentlyContinue
+          }
+          '@ | Set-Content -Path $logonScript -Encoding ascii
+          $vbs = Join-Path $env:ProgramData 'rdp-logon.vbs'
+          'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""{0}""", 0, False' -f $logonScript |
+            Set-Content -Path $vbs -Encoding ascii
+          $wscript = Join-Path $env:WINDIR 'System32\wscript.exe'
+          $action = New-ScheduledTaskAction -Execute $wscript -Argument "//B //Nologo `"$vbs`""
+          $account = "$env:COMPUTERNAME\RDP"
+          $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+          $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Highest
+          Register-ScheduledTask -TaskName 'RdpDesktopCleanup' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
+
+      - name: Install Tailscale (latest stable)
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $tsExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+          $installed = $false
+          try {
+            $version = (Invoke-RestMethod -Uri 'https://pkgs.tailscale.com/stable/?mode=json&os=windows' -TimeoutSec 30).Version
+            if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Unexpected version string: $version" }
+            $base = "https://pkgs.tailscale.com/stable/tailscale-setup-$version-amd64.msi"
+            $msi = Join-Path $env:RUNNER_TEMP 'tailscale.msi'
+            Invoke-WebRequest -Uri $base -OutFile $msi -TimeoutSec 300
+            $expected = $null
+            try {
+              $expected = ((Invoke-RestMethod -Uri "$base.sha256" -TimeoutSec 30).ToString().Trim() -split '\s+')[0]
+            } catch {
+              Write-Warning 'Checksum file unavailable; continuing without verification.'
+            }
+            if ($expected -and (Get-FileHash $msi -Algorithm SHA256).Hash -ne $expected.ToUpper()) { throw 'Tailscale MSI checksum mismatch.' }
+            $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/quiet', '/norestart' -Wait -PassThru
+            if ($p.ExitCode -notin 0, 1641, 3010) { throw "MSI exit code $($p.ExitCode)" }
+            Remove-Item $msi -Force
+            Write-Host "Tailscale $version installed."
+            $installed = $true
+          } catch {
+            Write-Warning "Direct MSI install failed: $($_.Exception.Message). Falling back to Chocolatey."
+          }
+          if (-not $installed) {
+            choco install tailscale -y --no-progress --limit-output
+            if ($LASTEXITCODE -notin 0, 1641, 3010) { throw "Chocolatey install failed with code $LASTEXITCODE" }
+          }
+          if (-not (Test-Path $tsExe)) { throw 'Tailscale executable missing.' }
+
+      - name: Connect Tailscale
+        timeout-minutes: 5
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+          Write-Host "::add-mask::$env:TS_KEY"
+          Start-Service -Name Tailscale -ErrorAction SilentlyContinue
+          & $ts up "--authkey=$env:TS_KEY" "--hostname=gh-rdp-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --accept-dns=false --unattended --reset --timeout=90s
+          if ($LASTEXITCODE -ne 0) { throw 'Tailscale authentication failed. Check the auth key, device approval and tailnet policy.' }
+
+          $ip = ''
+          for ($i = 0; $i -lt 20; $i++) {
+            $ip = (& $ts ip -4 | Select-Object -First 1)
+            if ($ip -match '^100\.\d+\.\d+\.\d+$') { break }
+            Start-Sleep -Seconds 3
+          }
+          if ($ip -notmatch '^100\.\d+\.\d+\.\d+$') { throw 'No Tailscale IPv4 address was assigned.' }
+          "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify RDP
+        run: |
+          $ok = $false
+          for ($i = 0; $i -lt 10; $i++) {
+            $r = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+            if ($r.TcpTestSucceeded) { $ok = $true; break }
+            Start-Sleep -Seconds 3
+          }
+          if (-not $ok) { throw 'TCP connection to RDP port 3389 failed.' }
+          Write-Host 'RDP is reachable on the tailnet.'
+
+      - name: Session - connect now
+        run: |
+          Write-Host ''
+          Write-Host '=== RDP ACCESS ==='
+          Write-Host "Address : $env:TAILSCALE_IP`:3389"
+          Write-Host 'Username: RDP'
+          if ($env:RDP_PASS_SOURCE -eq 'secret') {
+            Write-Host 'Password: value of the RDP_PASSWORD secret'
+          } else {
+            Write-Host "Password: $env:RDP_PASS"
+          }
+          Write-Host '=================='
+          Write-Host ''
+          Get-ChildItem -Path "$env:PUBLIC\Desktop" -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne 'desktop.ini' } |
+            Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
+          while ($true) { Start-Sleep -Seconds 300 }
+
+      - name: Disconnect and clean up
+        if: always()
+        run: |
+          $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+          if (Test-Path $ts) { & $ts logout }
+          Unregister-ScheduledTask -TaskName RdpDesktopCleanup -Confirm:$false -ErrorAction SilentlyContinue
+          Remove-LocalUser -Name 'RDP' -ErrorAction SilentlyContinue
+          Write-Host 'Oturum bitti. Runner ve icindeki dosyalar gecicidir.'
+          exit 0
